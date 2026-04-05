@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Earth at Night</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html, body {
+  width:100%; height:100%;
+  background:#000005;
+  overflow:hidden;
+  font-family:'Segoe UI', system-ui, sans-serif;
+}
+canvas { display:block; }
+#ui {
+  position:fixed; bottom:24px; left:50%; transform:translateX(-50%);
+  display:flex; flex-direction:column; align-items:center; gap:10px;
+  z-index:10; pointer-events:none;
+}
+#time-display {
+  font-size:13px; letter-spacing:0.12em; color:rgba(200,220,255,0.7);
+  background:rgba(0,5,20,0.55); padding:6px 18px; border-radius:20px;
+  border:1px solid rgba(100,150,255,0.15); backdrop-filter:blur(6px);
+}
+#hint {
+  font-size:11px; letter-spacing:0.08em; color:rgba(150,180,255,0.4);
+}
+#loading {
+  position:fixed; inset:0; display:flex; flex-direction:column;
+  align-items:center; justify-content:center; gap:16px;
+  background:#000005; z-index:20; transition:opacity 0.8s;
+}
+#loading p { color:rgba(150,180,255,0.7); font-size:13px; letter-spacing:0.1em; }
+#loading-bar-wrap {
+  width:200px; height:2px; background:rgba(100,150,255,0.15); border-radius:1px;
+}
+#loading-bar {
+  height:100%; width:0%; background:rgba(150,200,255,0.6); border-radius:1px;
+  transition:width 0.3s ease;
+}
+#info-panel {
+  position:fixed; top:20px; left:50%; transform:translateX(-50%);
+  font-size:12px; letter-spacing:0.08em; color:rgba(200,225,255,0.65);
+  background:rgba(0,5,20,0.55); padding:8px 20px; border-radius:20px;
+  border:1px solid rgba(100,150,255,0.15); backdrop-filter:blur(6px);
+  text-align:center; pointer-events:none;
+}
+</style>
+</head>
+<body>
+
+<div id="loading">
+  <p id="load-text">Loading Earth textures…</p>
+  <div id="loading-bar-wrap"><div id="loading-bar"></div></div>
+</div>
+
+<canvas id="c"></canvas>
+
+<div id="info-panel">
+  🌍 Earth at Night &nbsp;·&nbsp; <span id="utc-time">—</span> UTC &nbsp;·&nbsp; Drag to rotate &nbsp;·&nbsp; Scroll to zoom
+</div>
+
+<div id="ui">
+  <div id="time-display">—</div>
+  <div id="hint">Terminator line shows real-time day / night boundary</div>
+</div>
+
+<script>
+// ══════════════════════════════════════════════════════════
+// WEBGL EARTH GLOBE
+// Day/Night terminator from real sun position
+// Textures: Solar System Scope (CC BY 4.0 free)
+// ══════════════════════════════════════════════════════════
+
+const canvas = document.getElementById('c');
+const gl = canvas.getContext('webgl', {antialias:true});
+if(!gl){ alert('WebGL not supported'); }
+
+// ── Texture URLs ──
+// Using solarsystemscope.com free textures (CORS enabled)
+const DAY_URL   = 'https://www.solarsystemscope.com/textures/download/2k_earth_daymap.jpg';
+const NIGHT_URL = 'https://www.solarsystemscope.com/textures/download/2k_earth_nightmap.jpg';
+const CLOUD_URL = 'https://www.solarsystemscope.com/textures/download/2k_earth_clouds.jpg';
+
+// ── Resize ──
+function resize(){
+  canvas.width  = window.innerWidth;
+  canvas.height = window.innerHeight;
+  gl.viewport(0,0,canvas.width,canvas.height);
+}
+window.addEventListener('resize', resize); resize();
+
+// ── Shaders ──
+const VS = `
+  attribute vec3 aPos;
+  attribute vec2 aUV;
+  attribute vec3 aNorm;
+  uniform mat4 uMVP;
+  uniform mat4 uModel;
+  varying vec2 vUV;
+  varying vec3 vNormWorld;
+  varying vec3 vPos;
+  void main(){
+    vUV = aUV;
+    vNormWorld = (uModel * vec4(aNorm,0.0)).xyz;
+    vPos = (uModel * vec4(aPos,1.0)).xyz;
+    gl_Position = uMVP * vec4(aPos,1.0);
+  }
+`;
+
+const FS = `
+  precision highp float;
+  uniform sampler2D uDay;
+  uniform sampler2D uNight;
+  uniform sampler2D uClouds;
+  uniform vec3 uSunDir;   // direction TO sun, world space
+  varying vec2 vUV;
+  varying vec3 vNormWorld;
+  varying vec3 vPos;
+
+  void main(){
+    vec3 norm = normalize(vNormWorld);
+    float cosAngle = dot(norm, normalize(uSunDir));
+
+    // Day/night blend — soft terminator zone
+    float blend = smoothstep(-0.12, 0.12, cosAngle);
+
+    vec4 dayCol   = texture2D(uDay,   vUV);
+    vec4 nightCol = texture2D(uNight, vUV);
+    vec4 cloudCol = texture2D(uClouds, vUV);
+
+    // Boost night lights slightly so they glow
+    nightCol.rgb *= 1.6;
+
+    // Diffuse shading on day side
+    float diffuse = max(0.0, cosAngle);
+    float ambient = 0.04;
+    dayCol.rgb *= (ambient + diffuse * 0.96);
+
+    // Blend clouds on day side
+    vec3 dayClouded = mix(dayCol.rgb, vec3(1.0)*diffuse, cloudCol.r * 0.55);
+
+    // Final: blend day+clouds vs night
+    vec3 col = mix(nightCol.rgb, dayClouded, blend);
+
+    // Atmospheric rim glow (blue haze at limb)
+    float rim = 1.0 - abs(dot(norm, vec3(0.0,0.0,1.0)));
+    rim = pow(rim, 3.5);
+    vec3 atmo = vec3(0.15, 0.35, 0.80) * rim * (0.3 + 0.5*blend);
+    col += atmo;
+
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+function compileShader(src, type){
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if(!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    console.error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compileShader(VS, gl.VERTEX_SHADER));
+gl.attachShader(prog, compileShader(FS, gl.FRAGMENT_SHADER));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const aPos   = gl.getAttribLocation(prog,'aPos');
+const aUV    = gl.getAttribLocation(prog,'aUV');
+const aNorm  = gl.getAttribLocation(prog,'aNorm');
+const uMVP   = gl.getUniformLocation(prog,'uMVP');
+const uModel = gl.getUniformLocation(prog,'uModel');
+const uSunDir= gl.getUniformLocation(prog,'uSunDir');
+const uDay   = gl.getUniformLocation(prog,'uDay');
+const uNight = gl.getUniformLocation(prog,'uNight');
+const uClouds= gl.getUniformLocation(prog,'uClouds');
+
+// ── Sphere geometry ──
+function makeSphere(stacks, slices){
+  const pos=[], uv=[], norm=[], idx=[];
+  for(let i=0;i<=stacks;i++){
+    const phi = Math.PI * i/stacks;
+    for(let j=0;j<=slices;j++){
+      const theta = 2*Math.PI * j/slices;
+      const x = Math.sin(phi)*Math.cos(theta);
+      const y = Math.cos(phi);
+      const z = Math.sin(phi)*Math.sin(theta);
+      pos.push(x,y,z); norm.push(x,y,z);
+      uv.push(j/slices, i/stacks);
+    }
+  }
+  for(let i=0;i<stacks;i++){
+    for(let j=0;j<slices;j++){
+      const a=i*(slices+1)+j, b=a+slices+1;
+      idx.push(a,b,a+1, b,b+1,a+1);
+    }
+  }
+  return {pos:new Float32Array(pos), uv:new Float32Array(uv),
+          norm:new Float32Array(norm), idx:new Uint16Array(idx)};
+}
+const sphere = makeSphere(64, 128);
+
+function mkBuf(data, type=gl.ARRAY_BUFFER, usage=gl.STATIC_DRAW){
+  const b=gl.createBuffer(); gl.bindBuffer(type,b); gl.bufferData(type,data,usage); return b;
+}
+const posBuf  = mkBuf(sphere.pos);
+const uvBuf   = mkBuf(sphere.uv);
+const normBuf = mkBuf(sphere.norm);
+const idxBuf  = mkBuf(sphere.idx, gl.ELEMENT_ARRAY_BUFFER);
+
+// ── Matrix math ──
+function mat4(){return new Float32Array(16);}
+function identity(m){m.fill(0);m[0]=m[5]=m[10]=m[15]=1;return m;}
+function multiply(a,b,out){
+  const o=out||mat4();
+  for(let i=0;i<4;i++) for(let j=0;j<4;j++){
+    let s=0; for(let k=0;k<4;k++) s+=a[i*4+k]*b[k*4+j];
+    o[i*4+j]=s;
+  }
+  return o;
+}
+function perspective(fov,aspect,near,far){
+  const m=mat4(), f=1/Math.tan(fov/2);
+  m[0]=f/aspect; m[5]=f;
+  m[10]=(far+near)/(near-far); m[11]=-1;
+  m[14]=2*far*near/(near-far); m[15]=0;
+  return m;
+}
+function rotY(angle){
+  const m=identity(mat4()), c=Math.cos(angle), s=Math.sin(angle);
+  m[0]=c; m[2]=s; m[8]=-s; m[10]=c; return m;
+}
+function rotX(angle){
+  const m=identity(mat4()), c=Math.cos(angle), s=Math.sin(angle);
+  m[5]=c; m[6]=-s; m[9]=s; m[10]=c; return m;
+}
+function translate(tx,ty,tz){
+  const m=identity(mat4());
+  m[12]=tx; m[13]=ty; m[14]=tz; return m;
+}
+
+// ── Texture loading ──
+let loaded=0;
+const texDay=gl.createTexture(), texNight=gl.createTexture(), texClouds=gl.createTexture();
+
+function loadTex(tex, url, slot, label){
+  const img=new Image(); img.crossOrigin='anonymous';
+  img.onload=()=>{
+    gl.activeTexture(gl.TEXTURE0+slot);
+    gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGB,gl.RGB,gl.UNSIGNED_BYTE,img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+    loaded++;
+    document.getElementById('loading-bar').style.width=(loaded/3*100)+'%';
+    document.getElementById('load-text').textContent=`Loading ${label}… (${loaded}/3)`;
+    if(loaded===3){
+      const ldiv=document.getElementById('loading');
+      ldiv.style.opacity='0';
+      setTimeout(()=>ldiv.style.display='none',800);
+      requestAnimationFrame(render);
+    }
+  };
+  img.onerror=()=>{
+    // Fallback: create a simple procedural texture
+    gl.activeTexture(gl.TEXTURE0+slot);
+    gl.bindTexture(gl.TEXTURE_2D,tex);
+    const px=new Uint8Array(4);
+    if(slot===0){px[0]=20;px[1]=60;px[2]=120;px[3]=255;} // blue day
+    else if(slot===1){px[0]=255;px[1]=200;px[2]=50;px[3]=255;} // yellow night
+    else{px[0]=200;px[1]=200;px[2]=200;px[3]=255;} // grey cloud
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,px);
+    loaded++;
+    document.getElementById('loading-bar').style.width=(loaded/3*100)+'%';
+    if(loaded===3){
+      const ldiv=document.getElementById('loading');
+      ldiv.style.opacity='0';
+      setTimeout(()=>ldiv.style.display='none',800);
+      requestAnimationFrame(render);
+    }
+  };
+  img.src=url;
+}
+
+loadTex(texDay,    DAY_URL,   0, 'Day map');
+loadTex(texNight,  NIGHT_URL, 1, 'Night lights');
+loadTex(texClouds, CLOUD_URL, 2, 'Clouds');
+
+// ── Sun direction from real time ──
+function sunDirection(){
+  const now = new Date();
+  const dayOfYear = Math.floor((now - new Date(now.getFullYear(),0,0))/(1000*60*60*24));
+  // Solar declination (degrees)
+  const decl = -23.45 * Math.cos(2*Math.PI*(dayOfYear+10)/365);
+  const declRad = decl * Math.PI/180;
+  // Hour angle — sun is overhead at UTC noon shifted by equation of time (simplified)
+  const utcH = now.getUTCHours() + now.getUTCMinutes()/60 + now.getUTCSeconds()/3600;
+  const hourAngle = (utcH - 12) * 15 * Math.PI/180; // 15 deg per hour
+  // Sun direction in world space (globe aligned so 0° lon faces +Z when rotY=0)
+  const sx =  Math.cos(declRad) * Math.sin(hourAngle);
+  const sy =  Math.sin(declRad);
+  const sz =  Math.cos(declRad) * Math.cos(hourAngle);
+  return [sx, sy, sz];
+}
+
+// ── Starfield ──
+const STAR_COUNT = 2000;
+const starVS=`
+  attribute vec2 aPos;
+  attribute float aBright;
+  uniform vec2 uRes;
+  varying float vB;
+  void main(){
+    vB=aBright;
+    gl_Position=vec4(aPos,0.0,1.0);
+    gl_PointSize=aBright*2.2+0.4;
+  }
+`;
+const starFS=`
+  precision mediump float;
+  varying float vB;
+  void main(){
+    float d=length(gl_PointCoord-0.5)*2.0;
+    float a=smoothstep(1.0,0.0,d)*vB;
+    gl_FragColor=vec4(0.85+vB*0.15,0.9+vB*0.1,1.0,a);
+  }
+`;
+const starProg=gl.createProgram();
+gl.attachShader(starProg,compileShader(starVS,gl.VERTEX_SHADER));
+gl.attachShader(starProg,compileShader(starFS,gl.FRAGMENT_SHADER));
+gl.linkProgram(starProg);
+
+const starData=new Float32Array(STAR_COUNT*3);
+for(let i=0;i<STAR_COUNT;i++){
+  starData[i*3  ]=Math.random()*2-1;
+  starData[i*3+1]=Math.random()*2-1;
+  starData[i*3+2]=Math.pow(Math.random(),2);
+}
+const starBuf=mkBuf(starData);
+const sAPos=gl.getAttribLocation(starProg,'aPos');
+const sABr =gl.getAttribLocation(starProg,'aBright');
+const sURes=gl.getUniformLocation(starProg,'uRes');
+
+// ── Interaction ──
+let rotY_=0.3, rotX_=-0.2;
+let zoom=2.2;
+let dragging=false, lastX=0, lastY=0;
+let autoRotate=true;
+let autoRotateTimer=null;
+
+canvas.addEventListener('mousedown', e=>{dragging=true;lastX=e.clientX;lastY=e.clientY;autoRotate=false;});
+canvas.addEventListener('mousemove', e=>{
+  if(!dragging)return;
+  const dx=e.clientX-lastX, dy=e.clientY-lastY;
+  rotY_+=dx*0.005; rotX_+=dy*0.005;
+  rotX_=Math.max(-Math.PI/2+0.05, Math.min(Math.PI/2-0.05, rotX_));
+  lastX=e.clientX; lastY=e.clientY;
+});
+canvas.addEventListener('mouseup', ()=>{dragging=false; resumeAuto();});
+canvas.addEventListener('mouseleave', ()=>{dragging=false;});
+
+canvas.addEventListener('touchstart', e=>{
+  dragging=true; lastX=e.touches[0].clientX; lastY=e.touches[0].clientY;
+  autoRotate=false; e.preventDefault();
+},{passive:false});
+canvas.addEventListener('touchmove', e=>{
+  if(!dragging)return;
+  const dx=e.touches[0].clientX-lastX, dy=e.touches[0].clientY-lastY;
+  rotY_+=dx*0.005; rotX_+=dy*0.005;
+  rotX_=Math.max(-Math.PI/2+0.05, Math.min(Math.PI/2-0.05, rotX_));
+  lastX=e.touches[0].clientX; lastY=e.touches[0].clientY;
+  e.preventDefault();
+},{passive:false});
+canvas.addEventListener('touchend', ()=>{dragging=false; resumeAuto();});
+
+canvas.addEventListener('wheel', e=>{
+  zoom += e.deltaY * 0.002;
+  zoom = Math.max(1.3, Math.min(5.0, zoom));
+  e.preventDefault();
+},{passive:false});
+
+function resumeAuto(){
+  clearTimeout(autoRotateTimer);
+  autoRotateTimer=setTimeout(()=>autoRotate=true, 3000);
+}
+
+// ── Time display ──
+function updateTimeDisplay(){
+  const now=new Date();
+  const utc=now.toUTCString().match(/(\d+:\d+:\d+)/);
+  const local=now.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  document.getElementById('utc-time').textContent=utc?utc[1]:'—';
+  document.getElementById('time-display').textContent=
+    `UTC ${utc?utc[1]:'—'}  ·  Local ${local}`;
+}
+setInterval(updateTimeDisplay,1000);
+updateTimeDisplay();
+
+// ── Render ──
+gl.enable(gl.DEPTH_TEST);
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+let lastTime=0;
+function render(ts){
+  requestAnimationFrame(render);
+  const dt=(ts-lastTime)/1000; lastTime=ts;
+  if(autoRotate) rotY_+=0.05*dt;
+
+  const W=canvas.width, H=canvas.height;
+  gl.viewport(0,0,W,H);
+  gl.clearColor(0,0,0.02,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+
+  // Draw stars first (no depth write)
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(starProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER, starBuf);
+  gl.enableVertexAttribArray(sAPos);
+  gl.vertexAttribPointer(sAPos,2,gl.FLOAT,false,12,0);
+  gl.enableVertexAttribArray(sABr);
+  gl.vertexAttribPointer(sABr,1,gl.FLOAT,false,12,8);
+  gl.uniform2f(sURes,W,H);
+  gl.drawArrays(gl.POINTS,0,STAR_COUNT);
+  gl.enable(gl.DEPTH_TEST);
+
+  // Draw globe
+  gl.useProgram(prog);
+
+  const proj  = perspective(0.65, W/H, 0.1, 100);
+  const view  = translate(0, 0, -zoom);
+  const modelX= rotX(rotX_);
+  const modelY= rotY(rotY_);
+  const model = multiply(modelX, modelY);
+  const mv    = multiply(view, model);
+  const mvp   = multiply(proj, mv);
+
+  gl.uniformMatrix4fv(uMVP,   false, mvp);
+  gl.uniformMatrix4fv(uModel, false, model);
+
+  // Real sun direction
+  const sd = sunDirection();
+  gl.uniform3fv(uSunDir, sd);
+
+  // Bind textures
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texDay);    gl.uniform1i(uDay,0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texNight);  gl.uniform1i(uNight,1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texClouds); gl.uniform1i(uClouds,2);
+
+  // Draw sphere
+  gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+  gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+  gl.enableVertexAttribArray(aUV); gl.vertexAttribPointer(aUV,2,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
+  gl.enableVertexAttribArray(aNorm); gl.vertexAttribPointer(aNorm,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
+  gl.drawElements(gl.TRIANGLES, sphere.idx.length, gl.UNSIGNED_SHORT, 0);
+}
+</script>
+</body>
+</html>
